@@ -26,7 +26,29 @@ type BitwardenItem struct {
 	Login      *BitwardenLogin `json:"login,omitempty"`
 	SecureNote *BwSecureNote   `json:"secureNote,omitempty"`
 	Card       *BwCard         `json:"card,omitempty"`
+	Identity   *BwIdentity     `json:"identity,omitempty"`
 	Fields     []BwField       `json:"fields,omitempty"`
+}
+
+// BwIdentity holds personal identity fields for type-4 items.
+type BwIdentity struct {
+	Title          string `json:"title,omitempty"`
+	FirstName      string `json:"firstName,omitempty"`
+	MiddleName     string `json:"middleName,omitempty"`
+	LastName       string `json:"lastName,omitempty"`
+	Address1       string `json:"address1,omitempty"`
+	Address2       string `json:"address2,omitempty"`
+	City           string `json:"city,omitempty"`
+	State          string `json:"state,omitempty"`
+	PostalCode     string `json:"postalCode,omitempty"`
+	Country        string `json:"country,omitempty"`
+	Company        string `json:"company,omitempty"`
+	Email          string `json:"email,omitempty"`
+	Phone          string `json:"phone,omitempty"`
+	SSN            string `json:"ssn,omitempty"`
+	Username       string `json:"username,omitempty"`
+	PassportNumber string `json:"passportNumber,omitempty"`
+	LicenseNumber  string `json:"licenseNumber,omitempty"`
 }
 
 // BwSecureNote marks type-2 secure note items.
@@ -171,6 +193,8 @@ func BuildBitwardenJSON(vaultPath, masterPW, outPath string) (int, error) {
 		totp        string
 		card        BwCard
 		hasCard     bool
+		identity    BwIdentity
+		hasIdentity bool
 		userDup     int
 		passDup     int
 		totpDup     int
@@ -186,6 +210,8 @@ func BuildBitwardenJSON(vaultPath, masterPW, outPath string) (int, error) {
 				itemType = 2
 			case "creditcard":
 				itemType = 3
+			case "identity":
+				itemType = 4
 			}
 			a = &acc{
 				category: strings.ToLower(m.category),
@@ -245,6 +271,14 @@ func BuildBitwardenJSON(vaultPath, masterPW, outPath string) (int, error) {
 		}
 		if pt == "" {
 			continue
+		}
+
+		// Handle identity native fields on identity items (extras fall through to custom fields).
+		if a.category == "identity" {
+			a.hasIdentity = true
+			if assignIdentityField(&a.identity, typ, label, pt) {
+				continue
+			}
 		}
 
 		// Handle credit card native fields on creditcard items.
@@ -383,6 +417,14 @@ func BuildBitwardenJSON(vaultPath, masterPW, outPath string) (int, error) {
 			a.item.Type = 3
 			c := a.card
 			a.item.Card = &c
+		} else if a.hasIdentity && a.category == "identity" {
+			a.item.Type = 4
+			id := a.identity
+			if id.Email == "" && a.firstEmail != "" {
+				id.Email = a.firstEmail
+				a.emailIsUsed = true
+			}
+			a.item.Identity = &id
 		} else if a.hasCreds {
 			a.item.Type = 1
 			var uris []BitwardenURI
@@ -416,6 +458,52 @@ func BuildBitwardenJSON(vaultPath, masterPW, outPath string) (int, error) {
 		return 0, err
 	}
 	return len(exp.Items), nil
+}
+
+// assignIdentityField maps labeled Enpass identity fields into Bitwarden's
+// native type-4 Identity object. Unmapped fields return false so callers keep
+// them as custom fields (zero data loss).
+func assignIdentityField(id *BwIdentity, typ, label, val string) bool {
+	if typ == "email" && id.Email == "" {
+		id.Email = val
+		return true
+	}
+	if typ == "phone" && id.Phone == "" {
+		id.Phone = val
+		return true
+	}
+	key := strings.ToLower(strings.TrimSpace(label))
+	switch key {
+	case "first name", "firstname", "vorname":
+		if id.FirstName == "" { id.FirstName = val; return true }
+	case "middle name", "middlename":
+		if id.MiddleName == "" { id.MiddleName = val; return true }
+	case "last name", "lastname", "nachname":
+		if id.LastName == "" { id.LastName = val; return true }
+	case "street", "address", "address 1", "strasse", "straße":
+		if id.Address1 == "" { id.Address1 = val; return true }
+	case "address 2":
+		if id.Address2 == "" { id.Address2 = val; return true }
+	case "city", "stadt", "ort":
+		if id.City == "" { id.City = val; return true }
+	case "state", "province", "bundesland":
+		if id.State == "" { id.State = val; return true }
+	case "zip", "postal code", "zip code", "plz":
+		if id.PostalCode == "" { id.PostalCode = val; return true }
+	case "country", "land":
+		if id.Country == "" { id.Country = val; return true }
+	case "company", "organization", "firma":
+		if id.Company == "" { id.Company = val; return true }
+	case "email", "e-mail":
+		if id.Email == "" { id.Email = val; return true }
+	case "phone", "telephone", "telefon":
+		if id.Phone == "" { id.Phone = val; return true }
+	case "ssn", "social security number":
+		if id.SSN == "" { id.SSN = val; return true }
+	case "passport", "passport number":
+		if id.PassportNumber == "" { id.PassportNumber = val; return true }
+	}
+	return false
 }
 
 // parseCardExpiry normalizes Enpass expiry strings (e.g. "04/28", "04/2028", "2028-04").

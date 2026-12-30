@@ -114,6 +114,14 @@ func makeTestVault(t *testing.T) (path, masterPW string) {
 	rand.Read(noteKey)
 	db.Exec(`INSERT INTO item (uuid,title,key,deleted,trashed,category,note,favorite) VALUES ('33333333-3333-4333-8333-333333333333','Recovery Note',?,0,0,'note','offline codes',0)`, noteKey)
 
+	// Identity item (type=4) with both mapped native fields and custom extra.
+	idKey := make([]byte, 44)
+	rand.Read(idKey)
+	db.Exec(`INSERT INTO item (uuid,title,key,deleted,trashed,category,note,favorite) VALUES ('44444444-4444-4444-8444-444444444444','Jane Doe',?,0,0,'identity','',0)`, idKey)
+	db.Exec(`INSERT INTO itemfield (item_uuid,label,value,type,sensitive,deleted,orde) VALUES ('44444444-4444-4444-8444-444444444444','First Name','Jane','text',0,0,0)`)
+	db.Exec(`INSERT INTO itemfield (item_uuid,label,value,type,sensitive,deleted,orde) VALUES ('44444444-4444-4444-8444-444444444444','Email','jane@example.com','email',0,0,1)`)
+	db.Exec(`INSERT INTO itemfield (item_uuid,label,value,type,sensitive,deleted,orde) VALUES ('44444444-4444-4444-8444-444444444444','Steuernummer','12/345/67890','text',0,0,2)`)
+
 	priv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	der, _ := x509.MarshalECPrivateKey(priv)
 	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der})
@@ -164,8 +172,8 @@ func TestDecryptVaultAndAttachments(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DecryptVault: %v", err)
 	}
-	if stats.Items != 3 || stats.Passkeys != 1 || stats.Attachments != 3 {
-		t.Fatalf("stats = %+v, want items=3 passkeys=1 attachments=3", stats)
+	if stats.Items != 4 || stats.Passkeys != 1 || stats.Attachments != 3 {
+		t.Fatalf("stats = %+v, want items=4 passkeys=1 attachments=3", stats)
 	}
 	raw, _ := os.ReadFile(dumpPath)
 	var dump VaultDump
@@ -257,8 +265,8 @@ func TestBitwardenJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n != 3 {
-		t.Fatalf("want 3 items, got %d", n)
+	if n != 4 {
+		t.Fatalf("want 4 items, got %d", n)
 	}
 	raw, err := os.ReadFile(bwPath)
 	if err != nil {
@@ -323,6 +331,13 @@ func TestBitwardenJSON(t *testing.T) {
 	note, ok := byName["Recovery Note"]
 	if !ok || note.Type != 2 || note.Notes != "offline codes" || note.SecureNote == nil {
 		t.Errorf("Recovery Note unexpected: %+v", note)
+	}
+	ident, ok := byName["Jane Doe"]
+	if !ok || ident.Type != 4 || ident.Identity == nil || ident.Identity.FirstName != "Jane" || ident.Identity.Email != "jane@example.com" {
+		t.Errorf("Jane Doe identity unexpected: %+v", ident)
+	}
+	if len(ident.Fields) != 1 || ident.Fields[0].Name != "Steuernummer" {
+		t.Errorf("Jane Doe extra field dropped: %+v", ident.Fields)
 	}
 }
 
