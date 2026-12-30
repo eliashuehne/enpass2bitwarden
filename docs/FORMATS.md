@@ -57,10 +57,10 @@ worker):
 
 | Field | Requirement | Symptom if wrong |
 |---|---|---|
-| `credentialId` | `"b64." + base64(raw_bytes)` or GUID string | Extension offers nothing; page AbortError/timeout |
+| `credentialId` | `"b64." + base64url_nopad(raw_bytes)` or GUID string | iOS SDK 4.x `VendorError(240)` (`InvalidGuidError`) |
 | `keyAlgorithm` | `"ECDSA"` (WebCrypto name) | `importKey ... Algorithm: Unrecognized name` |
-| `keyValue` | base64(PKCS#8 DER) | signature failures |
-| `userHandle` | base64 exactly as registered | assertion rejected |
+| `keyValue` | `base64url_nopad(PKCS#8 DER)` (no `+`, `/`, `=`) | iOS SDK 4.x `VendorError(240)` (`NotB64UrlEncodedError`) |
+| `userHandle` | `base64url_nopad(raw_bytes)` (no `+`, `/`, `=`) | iOS SDK 4.x `VendorError(240)` (`NotB64UrlEncodedError`) |
 | `discoverable`, `counter` | strings, not bools/int | parse errors |
 
 Sources: bitwarden/clients `libs/common/src/platform/services/fido2/credential-id-utils.ts`,

@@ -228,9 +228,21 @@ func TestConvertPasskeys(t *testing.T) {
 	if len(c.CredentialID) <= 4 || c.CredentialID[:4] != "b64." {
 		t.Errorf("credentialId = %q, want b64. prefix", c.CredentialID)
 	}
-	der, dErr := base64.StdEncoding.DecodeString(c.KeyValue)
+	for name, val := range map[string]string{
+		"credentialId": strings.TrimPrefix(c.CredentialID, "b64."),
+		"keyValue":     c.KeyValue,
+		"userHandle":   c.UserHandle,
+	} {
+		if strings.ContainsAny(val, "+/=") {
+			t.Errorf("%s contains non-B64Url characters (+/=), breaks Bitwarden SDK 4.x: %q", name, val)
+		}
+		if _, err := base64.RawURLEncoding.DecodeString(val); err != nil {
+			t.Errorf("%s is not valid unpadded base64url: %v", name, err)
+		}
+	}
+	der, dErr := base64.RawURLEncoding.DecodeString(c.KeyValue)
 	if dErr != nil || len(der) < 100 {
-		t.Errorf("keyValue not valid PKCS8 b64 (len %d)", len(der))
+		t.Errorf("keyValue not valid PKCS8 b64url (len %d)", len(der))
 	}
 	if c.RpID != "example.com" {
 		t.Errorf("rpId = %q", c.RpID)
