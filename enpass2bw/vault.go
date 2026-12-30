@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -39,8 +40,10 @@ type ItemSummary struct {
 
 // AttachmentInfo maps an extracted attachment file to its Enpass item title.
 type AttachmentInfo struct {
-	File      string `json:"file"`
-	ItemTitle string `json:"item_title"`
+	File         string `json:"file"`                    // unique sanitized filename inside <outdir>/attachments/
+	OriginalName string `json:"original_name,omitempty"` // original filename recorded in Enpass
+	ItemTitle    string `json:"item_title"`
+	ItemUUID     string `json:"item_uuid,omitempty"`
 }
 
 // VaultDump is everything DecryptVault writes to <outdir>/dump.json.
@@ -60,27 +63,47 @@ type Stats struct {
 
 const sqlcipherDriver = "sqlite3"
 
+// rawKeyOverride is only populated by unit tests (see vault_test.go).
+// It is never read from environment variables in production binaries.
+var rawKeyOverride string
+
+// sqlcipherDSN builds a safe file: URI DSN so paths containing '?', '#', or '%'
+// cannot corrupt pragma query parsing.
+func sqlcipherDSN(path, rawHexKey string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		abs = path
+	}
+	u := url.URL{
+		Scheme: "file",
+		Path:   filepath.ToSlash(abs),
+	}
+	q := url.Values{}
+	q.Set("_pragma_key", "x'"+rawHexKey+"'")
+	q.Set("_pragma_cipher_compatibility", "4")
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
 func openVault(path, masterPW string) (*sql.DB, error) {
 	salt := make([]byte, 16)
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("cannot open vault: %w", err)
 	}
-	if _, err := f.Read(salt); err != nil {
+	if _, err := io.ReadFull(f, salt); err != nil {
 		f.Close()
-		return nil, err
+		return nil, fmt.Errorf("cannot read vault header: %w", err)
 	}
 	f.Close()
+
 	key := pbkdf2.Key([]byte(masterPW), salt, 320000, 64, sha512.New)
 	hk := hex.EncodeToString(key)[:64]
-	// Test hook: allow a fixed raw key so synthetic vaults are decryptable
-	// without reproducing Enpass's exact creation path (see vault_test.go).
-	if rk := os.Getenv("ENPASS2BW_TEST_RAW_KEY"); rk != "" {
-		hk = strings.TrimPrefix(rk, "x'")
+	if rawKeyOverride != "" {
+		hk = strings.TrimSuffix(strings.TrimPrefix(rawKeyOverride, "x'"), "'")
 	}
-	dsn := fmt.Sprintf("%s?_pragma_key=x'%s'&_pragma_cipher_compatibility=4",
-		path, hk)
-	db, err := sql.Open(sqlcipherDriver, dsn)
+
+	db, err := sql.Open(sqlcipherDriver, sqlcipherDSN(path, hk))
 	if err != nil {
 		return nil, err
 	}
@@ -97,15 +120,46 @@ func hd(s string) []byte {
 	return b
 }
 
+// sanitizeAttachmentName prevents path traversal and removes control/separator chars.
+func sanitizeAttachmentName(name string) string {
+	// Treat both '/' and '\' as separators in case the vault came from Windows.
+	n := strings.ReplaceAll(name, "\\", "/")
+	n = filepath.Base(n)
+	n = strings.TrimSpace(n)
+	if n == "" || n == "." || n == ".." || n == "/" {
+		return "attachment"
+	}
+	return n
+}
+
+// uniqueAttachmentName prevents filename collisions when multiple items share
+// an attachment name (e.g. "recovery.txt") while preserving extension.
+func uniqueAttachmentName(attUUID, origName string, used map[string]bool) string {
+	safe := sanitizeAttachmentName(origName)
+	if !used[safe] {
+		used[safe] = true
+		return safe
+	}
+	prefix := strings.ReplaceAll(attUUID, "-", "")
+	if len(prefix) > 8 {
+		prefix = prefix[:8]
+	}
+	cand := fmt.Sprintf("%s_%s", prefix, safe)
+	i := 2
+	for used[cand] {
+		cand = fmt.Sprintf("%s_%d_%s", prefix, i, safe)
+		i++
+	}
+	used[cand] = true
+	return cand
+}
+
 // DecryptVault unlocks an Enpass vault (raw .enpassdb or a complete
 // .enpassbackup ZIP) and writes dump.json + attachment files into outDir.
 // Returns the dump path and stats.
 func DecryptVault(vaultPath, outDir, masterPW string) (string, Stats, error) {
 	var stats Stats
 
-	// Accept .enpassbackup ZIPs directly: extract to a temp dir and use the
-	// vault inside. This is the easiest input for users on any sync setup —
-	// Enpass desktop clients can produce a full backup via File > Backup.
 	if strings.HasSuffix(strings.ToLower(vaultPath), ".enpassbackup") {
 		extracted, err := extractBackup(vaultPath)
 		if err != nil {
@@ -114,7 +168,7 @@ func DecryptVault(vaultPath, outDir, masterPW string) (string, Stats, error) {
 		defer os.RemoveAll(extracted)
 		vp, e := findVaultFile(extracted)
 		if e != nil {
-			return "", stats, err
+			return "", stats, e
 		}
 		vaultPath = vp
 	}
@@ -149,6 +203,10 @@ func DecryptVault(vaultPath, outDir, masterPW string) (string, Stats, error) {
 			}
 		}
 	}
+	if err := irows.Err(); err != nil {
+		irows.Close()
+		return "", stats, err
+	}
 	irows.Close()
 	stats.Items = len(dump.Items)
 
@@ -156,7 +214,7 @@ func DecryptVault(vaultPath, outDir, masterPW string) (string, Stats, error) {
 		p.relying_party_id, p.user_handle, p.user_display_name, p.label,
 		p.private_key, p.created_at
 		FROM passkeys p JOIN item i ON p.item_uuid=i.uuid
-		WHERE p.deleted=0 AND p.trashed=0`)
+		WHERE p.deleted=0 AND p.trashed=0 AND i.deleted=0 AND i.trashed=0`)
 	if err == nil {
 		defer prows.Close()
 		for prows.Next() {
@@ -193,24 +251,32 @@ func DecryptVault(vaultPath, outDir, masterPW string) (string, Stats, error) {
 	stats.Passkeys = len(dump.Passkeys)
 
 	attDir := filepath.Join(outDir, "attachments")
-	arows, err := db.Query(`SELECT a.uuid, a.name, i.title, i.key, a.password, a.data
-		FROM attachment a JOIN item i ON a.item_uuid=i.uuid WHERE a.deleted=0`)
+	arows, err := db.Query(`SELECT a.uuid, a.item_uuid, a.name, i.title, i.key, a.password, a.data
+		FROM attachment a JOIN item i ON a.item_uuid=i.uuid
+		WHERE a.deleted=0 AND i.deleted=0 AND i.trashed=0`)
 	if err != nil {
 		return "", stats, err
 	}
 	defer arows.Close()
+	usedNames := map[string]bool{}
 	for arows.Next() {
-		var au, name, title string
+		var au, iu, name, title string
 		var ik, pwCol, data []byte
-		if e := arows.Scan(&au, &name, &title, &ik, &pwCol, &data); e != nil {
+		if e := arows.Scan(&au, &iu, &name, &title, &ik, &pwCol, &data); e != nil {
 			continue
 		}
-		outPath := filepath.Join(attDir, name)
+		safeName := uniqueAttachmentName(au, name, usedNames)
+		outPath := filepath.Join(attDir, safeName)
 
 		if len(data) > 0 { // inline = plaintext by design
-			if os.WriteFile(outPath, data, 0600) == nil {
+			if err := os.WriteFile(outPath, data, 0600); err == nil {
 				dump.AttFiles = append(dump.AttFiles, outPath)
-				dump.Attachments = append(dump.Attachments, AttachmentInfo{File: name, ItemTitle: strings.TrimSpace(title)})
+				dump.Attachments = append(dump.Attachments, AttachmentInfo{
+					File:         safeName,
+					OriginalName: name,
+					ItemTitle:    strings.TrimSpace(title),
+					ItemUUID:     iu,
+				})
 				stats.Attachments++
 			}
 			continue
@@ -228,14 +294,13 @@ func DecryptVault(vaultPath, outDir, masterPW string) (string, Stats, error) {
 		if _, statErr := os.Stat(extPath); statErr != nil {
 			cand := filepath.Join(filepath.Dir(vaultPath), "Enpass", au+".enpassattach")
 			if _, s2 := os.Stat(cand); s2 != nil {
-				fmt.Fprintf(os.Stderr, "skip %s: %s.enpassattach not found next to vault\n", name, au)
+				Warn("skip %s: %s.enpassattach not found next to vault", name, au)
 				continue
 			}
 			extPath = cand
 		}
 		hk := hex.EncodeToString(raw)[:64]
-		adb, e := sql.Open(sqlcipherDriver,
-			fmt.Sprintf("%s?_pragma_key=x'%s'&_pragma_cipher_compatibility=4", extPath, hk))
+		adb, e := sql.Open(sqlcipherDriver, sqlcipherDSN(extPath, hk))
 		if e != nil {
 			continue
 		}
@@ -252,13 +317,21 @@ func DecryptVault(vaultPath, outDir, masterPW string) (string, Stats, error) {
 		if found {
 			if err := os.WriteFile(outPath, blob, 0600); err == nil {
 				dump.AttFiles = append(dump.AttFiles, outPath)
-				dump.Attachments = append(dump.Attachments, AttachmentInfo{File: name, ItemTitle: strings.TrimSpace(title)})
+				dump.Attachments = append(dump.Attachments, AttachmentInfo{
+					File:         safeName,
+					OriginalName: name,
+					ItemTitle:    strings.TrimSpace(title),
+					ItemUUID:     iu,
+				})
 				stats.Attachments++
 			}
 		}
 	}
 
-	out, _ := json.MarshalIndent(dump, "", "  ")
+	out, err := json.MarshalIndent(dump, "", "  ")
+	if err != nil {
+		return "", stats, err
+	}
 	dumpFile := filepath.Join(outDir, "dump.json")
 	if err := os.WriteFile(dumpFile, out, 0600); err != nil {
 		return "", stats, err
@@ -277,29 +350,38 @@ func extractBackup(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	cleanTmp := filepath.Clean(tmp) + string(os.PathSeparator)
 	for _, f := range zr.File {
-		target := filepath.Join(tmp, filepath.FromSlash(f.Name))
-		if !strings.HasPrefix(target, filepath.Clean(tmp)+string(os.PathSeparator)) {
+		target := filepath.Clean(filepath.Join(tmp, filepath.FromSlash(f.Name)))
+		if !strings.HasPrefix(target, cleanTmp) {
 			continue // zip-slip guard
 		}
 		if f.FileInfo().IsDir() {
-			os.MkdirAll(target, 0700)
+			if err := os.MkdirAll(target, 0700); err != nil {
+				os.RemoveAll(tmp)
+				return "", err
+			}
 			continue
 		}
 		if e := os.MkdirAll(filepath.Dir(target), 0700); e != nil {
+			os.RemoveAll(tmp)
 			return "", e
 		}
 		src, e := f.Open()
 		if e != nil {
+			os.RemoveAll(tmp)
 			return "", e
 		}
 		dst, e := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
 		if e != nil {
 			src.Close()
+			os.RemoveAll(tmp)
 			return "", e
 		}
 		if _, e := io.Copy(dst, src); e != nil {
-			src.Close(); dst.Close()
+			src.Close()
+			dst.Close()
+			os.RemoveAll(tmp)
 			return "", e
 		}
 		src.Close()

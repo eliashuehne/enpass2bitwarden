@@ -12,16 +12,8 @@ import (
 type PasskeyApplyResult struct {
 	RP     string `json:"rp"`
 	Item   string `json:"item"`
-	Status string `json:"status"` // updated | already-present | no-cipher | error
+	Status string `json:"status"` // updated | already-present | no-cipher | ambiguous | error
 	Error  string `json:"error,omitempty"`
-}
-
-func bwEnv(session string) []string {
-	env := append(os.Environ(), "BW_NOINTERACTION=true")
-	if session != "" {
-		env = append(env, "BW_SESSION="+session)
-	}
-	return env
 }
 
 func bwRun(env []string, args ...string) (string, string, error) {
@@ -34,10 +26,62 @@ func bwRun(env []string, args ...string) (string, string, error) {
 	return out.String(), errb.String(), err
 }
 
+// indexCiphersByTitle indexes Bitwarden ciphers by lowercased trimmed name,
+// keeping track of duplicate titles so callers never silently attach to the
+// wrong item.
+func indexCiphersByTitle(items []map[string]any) map[string][]map[string]any {
+	byTitle := map[string][]map[string]any{}
+	for _, it := range items {
+		if name, ok := it["name"].(string); ok {
+			key := strings.ToLower(strings.TrimSpace(name))
+			if key != "" {
+				byTitle[key] = append(byTitle[key], it)
+			}
+		}
+	}
+	return byTitle
+}
+
+// matchCipher resolves an Enpass item title (and fallback rpId) to a single
+// unambiguous Bitwarden cipher. It intentionally refuses to match generic TLD
+// labels or duplicate titles.
+func matchCipher(byTitle map[string][]map[string]any, title, rpID string) (map[string]any, string) {
+	check := func(candidate string) (map[string]any, string, bool) {
+		k := strings.ToLower(strings.TrimSpace(candidate))
+		if k == "" {
+			return nil, "", false
+		}
+		hits := byTitle[k]
+		if len(hits) == 1 {
+			return hits[0], "ok", true
+		}
+		if len(hits) > 1 {
+			return nil, "ambiguous", true
+		}
+		return nil, "", false
+	}
+
+	if c, status, done := check(title); done {
+		return c, status
+	}
+	if c, status, done := check(rpID); done {
+		return c, status
+	}
+	// Only check the registrable domain label (never the TLD or short generic labels).
+	parts := strings.Split(strings.ToLower(strings.TrimSpace(rpID)), ".")
+	if len(parts) >= 2 {
+		label := parts[len(parts)-2]
+		if len(label) >= 4 {
+			if c, status, done := check(label); done {
+				return c, status
+			}
+		}
+	}
+	return nil, "no-cipher"
+}
+
 // ApplyPasskeys attaches converted fido2Credentials to their matching Bitwarden
-// ciphers via the bw CLI. Cipher matching uses the Enpass item title recorded in
-// dump.json (same ground truth as the attachment uploader).
-// session is the BW_SESSION key; empty inherits from the environment.
+// ciphers via the bw CLI.
 func ApplyPasskeys(dumpPath, session string) ([]PasskeyApplyResult, int, error) {
 	data, err := os.ReadFile(dumpPath)
 	if err != nil {
@@ -56,7 +100,7 @@ func ApplyPasskeys(dumpPath, session string) ([]PasskeyApplyResult, int, error) 
 		uuidTitle[it.UUID] = it.Title
 	}
 
-	env := bwEnv(session)
+	env := environWithSession(session)
 
 	itemsJSON, errS, err := bwRun(env, "list", "items")
 	if err != nil {
@@ -67,47 +111,24 @@ func ApplyPasskeys(dumpPath, session string) ([]PasskeyApplyResult, int, error) 
 		return nil, 0, err
 	}
 
-	byTitle := map[string]map[string]any{}
-	for _, it := range items {
-		if name, ok := it["name"].(string); ok {
-			byTitle[strings.ToLower(name)] = it
-		}
-	}
-
-	findCipher := func(rp string) (map[string]any, bool) {
-		if c, ok := byTitle[strings.ToLower(rp)]; ok {
-			return c, true
-		}
-		parts := strings.Split(rp, ".")
-		for _, p := range parts {
-			if c, ok := byTitle[p]; ok {
-				return c, true
-			}
-			if len(p) > 0 {
-				up := strings.ToUpper(p[:1]) + p[1:]
-				if c, ok := byTitle[up]; ok {
-					return c, true
-				}
-			}
-		}
-		return nil, false
-	}
-
-	results := make([]PasskeyApplyResult, 0, len(creds.ByItem))
+	byTitle := indexCiphersByTitle(items)
+	results := make([]PasskeyApplyResult, 0, creds.Count)
 	okCount := 0
 
 	for itemUUID, arr := range creds.ByItem {
-		rp := uuidTitle[itemUUID]
-		if rp == "" {
-			rp = itemUUID
+		itemTitle := uuidTitle[itemUUID]
+		if itemTitle == "" {
+			itemTitle = itemUUID
 		}
 		for _, cred := range arr {
-			res := PasskeyApplyResult{RP: rp}
+			res := PasskeyApplyResult{RP: cred.RpID, Item: itemTitle}
 
-			cipher, found := findCipher(rp)
-			if !found {
-				res.Status = "no-cipher"
-				res.Item = rp
+			cipher, matchStatus := matchCipher(byTitle, itemTitle, cred.RpID)
+			if matchStatus != "ok" {
+				res.Status = matchStatus
+				if matchStatus == "ambiguous" {
+					res.Error = fmt.Sprintf("multiple ciphers named %q — rename to disambiguate", itemTitle)
+				}
 				results = append(results, res)
 				continue
 			}
@@ -115,17 +136,16 @@ func ApplyPasskeys(dumpPath, session string) ([]PasskeyApplyResult, int, error) 
 			id, _ := cipher["id"].(string)
 			res.Item = name
 
-			login, _ := cipher["login"].(map[string]any)
-			existing, _ := login["fido2Credentials"].([]any)
-			already := false
-			for _, e := range existing {
-				em, ok := e.(map[string]any)
-				if ok && em["credentialId"] == cred.CredentialID {
-					already = true
-					break
-				}
+			login, ok := cipher["login"].(map[string]any)
+			if !ok || login == nil {
+				res.Status = "error"
+				res.Error = fmt.Sprintf("cipher %q is not a login item (no login object)", name)
+				results = append(results, res)
+				continue
 			}
-			if already {
+
+			existing, _ := login["fido2Credentials"].([]any)
+			if hasCredential(existing, cred.CredentialID) {
 				res.Status = "already-present"
 				results = append(results, res)
 				continue
@@ -134,25 +154,7 @@ func ApplyPasskeys(dumpPath, session string) ([]PasskeyApplyResult, int, error) 
 			login["fido2Credentials"] = append(existing, cred)
 			cipher["login"] = login
 
-			payload, mErr := json.Marshal(cipher)
-			if mErr != nil {
-				res.Status = "error"
-				res.Error = mErr.Error()
-				results = append(results, res)
-				continue
-			}
-			cmd := exec.Command("bw", "encode")
-			cmd.Env = env
-			cmd.Stdin = strings.NewReader(string(payload))
-			encoded, encErr := cmd.Output()
-			if encErr != nil {
-				res.Status = "error"
-				res.Error = encErr.Error()
-				results = append(results, res)
-				continue
-			}
-
-			_, editErrS, editErr := bwRun(env, "edit", "item", id, string(encoded))
+			editErrS, editErr := encodeAndEdit(env, id, cipher)
 			if editErr != nil && !strings.Contains(editErrS, "out of date") {
 				res.Status = "error"
 				res.Error = strings.TrimSpace(editErrS)
@@ -161,53 +163,57 @@ func ApplyPasskeys(dumpPath, session string) ([]PasskeyApplyResult, int, error) 
 			}
 			if editErr != nil { // stale client: sync + retry once
 				bwRun(env, "sync")
-				listOut, _, listErr := bwRun(env, "list", "items")
-				if listErr == nil {
-					var fresh []map[string]any
-					if json.Unmarshal([]byte(listOut), &fresh) == nil {
-						for _, it := range fresh {
-							if it["id"] == id {
-								cipher = it
-							}
-						}
-					}
-					lg, _ := cipher["login"].(map[string]any)
-					ex2, _ := lg["fido2Credentials"].([]any)
-					dup := false
-					for _, e := range ex2 {
-						em, _ := e.(map[string]any)
-						if em["credentialId"] == cred.CredentialID {
-							dup = true
-							break
-						}
-					}
-					if !dup {
-						lg["fido2Credentials"] = append(ex2, cred)
-						cipher["login"] = lg
-						pl2, _ := json.Marshal(cipher)
-						c2 := exec.Command("bw", "encode")
-						c2.Env = env
-						c2.Stdin = strings.NewReader(string(pl2))
-						enc2, ee := c2.Output()
-						if ee == nil {
-							_, es2, e2 := bwRun(env, "edit", "item", id, string(enc2))
-							if e2 == nil {
-								res.Status = "updated"
-								okCount++
-								results = append(results, res)
-								break
-							}
-							res.Error = strings.TrimSpace(es2)
-						}
-					} else {
-						res.Status = "already-present"
-						results = append(results, res)
+				listOut, listErrS, listErr := bwRun(env, "list", "items")
+				if listErr != nil {
+					res.Status = "error"
+					res.Error = fmt.Sprintf("sync retry list failed: %s", strings.TrimSpace(listErrS))
+					results = append(results, res)
+					continue
+				}
+				var fresh []map[string]any
+				if err := json.Unmarshal([]byte(listOut), &fresh); err != nil {
+					res.Status = "error"
+					res.Error = err.Error()
+					results = append(results, res)
+					continue
+				}
+				var freshCipher map[string]any
+				for _, it := range fresh {
+					if it["id"] == id {
+						freshCipher = it
 						break
 					}
 				}
-				res.Status = "error"
-				results = append(results, res)
-				continue
+				if freshCipher == nil {
+					res.Status = "error"
+					res.Error = "cipher disappeared during retry"
+					results = append(results, res)
+					continue
+				}
+				lg, ok := freshCipher["login"].(map[string]any)
+				if !ok || lg == nil {
+					res.Status = "error"
+					res.Error = "fresh cipher has no login object"
+					results = append(results, res)
+					continue
+				}
+				ex2, _ := lg["fido2Credentials"].([]any)
+				if hasCredential(ex2, cred.CredentialID) {
+					res.Status = "already-present"
+					results = append(results, res)
+					continue
+				}
+				lg["fido2Credentials"] = append(ex2, cred)
+				freshCipher["login"] = lg
+				es2, e2 := encodeAndEdit(env, id, freshCipher)
+				if e2 != nil {
+					res.Status = "error"
+					res.Error = strings.TrimSpace(es2)
+					results = append(results, res)
+					continue
+				}
+				// Update cached copy so subsequent passkeys on the same item stay consistent.
+				cipher = freshCipher
 			}
 			res.Status = "updated"
 			okCount++
@@ -215,4 +221,30 @@ func ApplyPasskeys(dumpPath, session string) ([]PasskeyApplyResult, int, error) 
 		}
 	}
 	return results, okCount, nil
+}
+
+func hasCredential(existing []any, credID string) bool {
+	for _, e := range existing {
+		em, ok := e.(map[string]any)
+		if ok && em["credentialId"] == credID {
+			return true
+		}
+	}
+	return false
+}
+
+func encodeAndEdit(env []string, id string, cipher map[string]any) (string, error) {
+	payload, err := json.Marshal(cipher)
+	if err != nil {
+		return err.Error(), err
+	}
+	cmd := exec.Command("bw", "encode")
+	cmd.Env = env
+	cmd.Stdin = strings.NewReader(string(payload))
+	encoded, err := cmd.Output()
+	if err != nil {
+		return err.Error(), err
+	}
+	_, editErrS, editErr := bwRun(env, "edit", "item", id, strings.TrimSpace(string(encoded)))
+	return editErrS, editErr
 }

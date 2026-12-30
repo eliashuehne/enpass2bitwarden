@@ -11,18 +11,14 @@ import (
 
 // AttachResult reports the outcome for one attachment file.
 type AttachResult struct {
-	File    string `json:"file"`
-	Cipher  string `json:"cipher"`
-	Status  string `json:"status"` // OK | NO-CIPHER | FAIL
-	Detail  string `json:"detail,omitempty"`
+	File   string `json:"file"`
+	Cipher string `json:"cipher"`
+	Status string `json:"status"` // OK | NO-CIPHER | AMBIGUOUS | FAIL
+	Detail string `json:"detail,omitempty"`
 }
 
-const attachUsage = `attachments must be mapped to their Enpass item titles.
-Run "decrypt" first: dump.json contains items[] and attachment_files[].`
-
-// UploadAttachments walks attDir, matches each file to a cipher by comparing
-// the file name against the item titles in dump.json (fuzzy: lowercase,
-// trimmed), and uploads it with `bw create attachment --itemid ... --file ...`.
+// UploadAttachments matches each extracted attachment to a single unambiguous
+// Bitwarden cipher by normalized item title and uploads it via `bw`.
 func UploadAttachments(dumpPath string, session string) (ok, fail, skipped int, err error) {
 	raw, e := os.ReadFile(dumpPath)
 	if e != nil {
@@ -39,7 +35,6 @@ func UploadAttachments(dumpPath string, session string) (ok, fail, skipped int, 
 		return 0, 0, 0, fmt.Errorf("bw CLI not found in PATH")
 	}
 
-	// index ciphers by normalized title
 	out, e := runBW(env, bwBin, "list", "items")
 	if e != nil {
 		return 0, 0, 0, fmt.Errorf("bw list items: %w", e)
@@ -52,14 +47,17 @@ func UploadAttachments(dumpPath string, session string) (ok, fail, skipped int, 
 		return 0, 0, 0, fmt.Errorf("bw list items output: %w", e)
 	}
 	norm := func(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
-	byTitle := map[string]string{}
+	byTitle := map[string][]string{}
 	for _, c := range ciphers {
-		byTitle[norm(c.Name)] = c.ID
+		k := norm(c.Name)
+		if k != "" {
+			byTitle[k] = append(byTitle[k], c.ID)
+		}
 	}
 
 	attDir := filepath.Join(filepath.Dir(dumpPath), "attachments")
 	for _, ai := range dump.Attachments {
-		base := ai.File
+		base := sanitizeAttachmentName(ai.File)
 		path := filepath.Join(attDir, base)
 		if _, e := os.Stat(path); e != nil {
 			fmt.Printf("FAIL  %-45s file missing: %v\n", base, e)
@@ -67,13 +65,18 @@ func UploadAttachments(dumpPath string, session string) (ok, fail, skipped int, 
 			continue
 		}
 		title := ai.ItemTitle
-		cid, known := byTitle[norm(title)]
-		if !known {
+		hits := byTitle[norm(title)]
+		if len(hits) == 0 {
 			fmt.Printf("SKIP  %-45s no cipher named %q\n", base, title)
 			skipped++
 			continue
 		}
-		r := exec.Command(bwBin, "create", "attachment", "--itemid", cid, "--file", path)
+		if len(hits) > 1 {
+			fmt.Printf("SKIP  %-45s ambiguous: %d ciphers named %q\n", base, len(hits), title)
+			skipped++
+			continue
+		}
+		r := exec.Command(bwBin, "create", "attachment", "--itemid", hits[0], "--file", path)
 		r.Env = env
 		if e := r.Run(); e != nil {
 			fmt.Printf("FAIL  %-45s -> %s: %v\n", base, title, e)
@@ -86,28 +89,19 @@ func UploadAttachments(dumpPath string, session string) (ok, fail, skipped int, 
 	return ok, fail, skipped, nil
 }
 
-func strings_TrimExt(s string) string {
-	for i := len(s) - 1; i >= 0; i-- {
-		if s[i] == '.' {
-			if i > 0 {
-				return s[:i]
-			}
-			break
-		}
-	}
-	return s
-}
-
 func environWithSession(session string) []string {
 	env := os.Environ()
-	filtered := env[:0]
+	filtered := make([]string, 0, len(env)+2)
 	for _, kv := range env {
-		if strings.HasPrefix(kv, "BW_SESSION=") {
+		if strings.HasPrefix(kv, "BW_SESSION=") || strings.HasPrefix(kv, "BW_NOINTERACTION=") {
 			continue
 		}
 		filtered = append(filtered, kv)
 	}
-	return append(filtered, "BW_SESSION="+session, "BW_NOINTERACTION=true")
+	if session != "" {
+		filtered = append(filtered, "BW_SESSION="+session)
+	}
+	return append(filtered, "BW_NOINTERACTION=true")
 }
 
 func runBW(env []string, args ...string) (string, error) {

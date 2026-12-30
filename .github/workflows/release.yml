@@ -27,7 +27,7 @@ jobs:
 
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.22'
+          go-version: '1.26'
 
       # go-sqlcipher vendors its own codec-enabled sqlite3.c — no system
       # sqlcipher library needed, only a C compiler (present on all runners;
