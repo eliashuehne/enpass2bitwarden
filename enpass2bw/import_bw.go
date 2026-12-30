@@ -25,12 +25,23 @@ type BitwardenItem struct {
 	Favorite   bool            `json:"favorite"`
 	Login      *BitwardenLogin `json:"login,omitempty"`
 	SecureNote *BwSecureNote   `json:"secureNote,omitempty"`
+	Card       *BwCard         `json:"card,omitempty"`
 	Fields     []BwField       `json:"fields,omitempty"`
 }
 
 // BwSecureNote marks type-2 secure note items.
 type BwSecureNote struct {
 	Type int `json:"type"`
+}
+
+// BwCard holds credit/debit card details for type-3 items.
+type BwCard struct {
+	CardholderName string `json:"cardholderName,omitempty"`
+	Brand          string `json:"brand,omitempty"`
+	Number         string `json:"number,omitempty"`
+	ExpMonth       string `json:"expMonth,omitempty"`
+	ExpYear        string `json:"expYear,omitempty"`
+	Code           string `json:"code,omitempty"`
 }
 
 // BitwardenLogin holds credential data for type-1 items.
@@ -61,8 +72,10 @@ type bitwardenExport struct {
 }
 
 // BuildBitwardenJSON converts an Enpass vault (raw .enpassdb or .enpassbackup)
-// into the Bitwarden JSON import format, decrypting all sensitive fields,
-// preserving notes, folders, favorites, URIs, and duplicate fields.
+// into the Bitwarden JSON import format, decrypting AES-GCM fields, preserving
+// plaintext sensitive fields (PINs/CVCs/recovery codes/private keys), notes,
+// folders, favorites, URIs, email-as-username fallback, credit cards, and
+// duplicate fields.
 func BuildBitwardenJSON(vaultPath, masterPW, outPath string) (int, error) {
 	extract := vaultPath
 	if strings.HasSuffix(strings.ToLower(vaultPath), ".enpassbackup") {
@@ -83,7 +96,7 @@ func BuildBitwardenJSON(vaultPath, masterPW, outPath string) (int, error) {
 	}
 	defer db.Close()
 
-	// Optional: load folders if the schema has them.
+	// Load folders (Enpass v6 uses `folder_items`; older schemas may use `itemfolder`).
 	exp := bitwardenExport{}
 	itemFolder := map[string]string{}
 	if frows, ferr := db.Query(`SELECT uuid, title FROM folder WHERE deleted=0`); ferr == nil {
@@ -95,7 +108,11 @@ func BuildBitwardenJSON(vaultPath, masterPW, outPath string) (int, error) {
 		}
 		frows.Close()
 	}
-	if ifrows, iferr := db.Query(`SELECT item_uuid, folder_uuid FROM itemfolder`); iferr == nil {
+	for _, tbl := range []string{"folder_items", "itemfolder"} {
+		ifrows, iferr := db.Query(`SELECT item_uuid, folder_uuid FROM ` + tbl)
+		if iferr != nil {
+			continue
+		}
 		for ifrows.Next() {
 			var iu, fu string
 			if ifrows.Scan(&iu, &fu) == nil && itemFolder[iu] == "" {
@@ -103,9 +120,12 @@ func BuildBitwardenJSON(vaultPath, masterPW, outPath string) (int, error) {
 			}
 		}
 		ifrows.Close()
+		if len(itemFolder) > 0 {
+			break
+		}
 	}
 
-	// Load item metadata (notes, category, favorite) gracefully across schema variants.
+	// Load item metadata gracefully across schema variants.
 	type itemMeta struct {
 		title    string
 		category string
@@ -139,27 +159,36 @@ func BuildBitwardenJSON(vaultPath, masterPW, outPath string) (int, error) {
 	}
 	irows.Close()
 
-	// Gather fields per item, keeping duplicates as custom fields instead of overwriting.
 	type acc struct {
-		item     BitwardenItem
-		urls     []string
-		user     string
-		pass     string
-		totp     string
-		userDup  int
-		passDup  int
-		totpDup  int
-		hasCreds bool
+		item        BitwardenItem
+		category    string
+		urls        []string
+		user        string
+		firstEmail  string
+		emailLabel  string
+		emailIsUsed bool
+		pass        string
+		totp        string
+		card        BwCard
+		hasCard     bool
+		userDup     int
+		passDup     int
+		totpDup     int
+		hasCreds    bool
 	}
 	items := map[string]*acc{}
 	ensureAcc := func(iu string, m itemMeta) *acc {
 		a := items[iu]
 		if a == nil {
 			itemType := 1
-			if strings.EqualFold(m.category, "note") {
+			switch strings.ToLower(m.category) {
+			case "note":
 				itemType = 2
+			case "creditcard":
+				itemType = 3
 			}
 			a = &acc{
+				category: strings.ToLower(m.category),
 				item: BitwardenItem{
 					Type:     itemType,
 					FolderID: itemFolder[iu],
@@ -173,7 +202,7 @@ func BuildBitwardenJSON(vaultPath, masterPW, outPath string) (int, error) {
 		return a
 	}
 
-	// Pre-populate items so note-only items with zero itemfield rows are never dropped.
+	// Pre-populate note-only items so items with zero itemfield rows aren't dropped.
 	for iu, m := range metas {
 		if m.title == "" {
 			continue
@@ -210,12 +239,49 @@ func BuildBitwardenJSON(vaultPath, masterPW, outPath string) (int, error) {
 		pt, ok := decodeFieldValue(typ, val, key, iu, sensitive)
 		if !ok {
 			if len(val) > 0 {
-				Warn("could not decrypt sensitive field %q (%s) on %q, skipping", label, typ, m.title)
+				Warn("could not decrypt field %q (%s) on %q, skipping", label, typ, m.title)
 			}
 			continue
 		}
 		if pt == "" {
 			continue
+		}
+
+		// Handle credit card native fields on creditcard items.
+		if a.category == "creditcard" {
+			switch typ {
+			case "ccName":
+				if a.card.CardholderName == "" {
+					a.card.CardholderName = pt
+					a.hasCard = true
+					continue
+				}
+			case "ccNumber":
+				if a.card.Number == "" {
+					a.card.Number = pt
+					a.hasCard = true
+					continue
+				}
+			case "ccType":
+				if a.card.Brand == "" {
+					a.card.Brand = pt
+					a.hasCard = true
+					continue
+				}
+			case "ccCvc":
+				if a.card.Code == "" {
+					a.card.Code = pt
+					a.hasCard = true
+					continue
+				}
+			case "ccExpiry":
+				mm, yy := parseCardExpiry(pt)
+				if mm != "" || yy != "" {
+					a.card.ExpMonth, a.card.ExpYear = mm, yy
+					a.hasCard = true
+					continue
+				}
+			}
 		}
 
 		switch typ {
@@ -228,6 +294,17 @@ func BuildBitwardenJSON(vaultPath, masterPW, outPath string) (int, error) {
 				name := label
 				if name == "" {
 					name = fmt.Sprintf("Username %d", a.userDup+1)
+				}
+				a.item.Fields = append(a.item.Fields, BwField{Type: 0, Name: name, Value: pt})
+			}
+		case "email":
+			if a.firstEmail == "" && a.category != "creditcard" {
+				a.firstEmail = pt
+				a.emailLabel = label
+			} else {
+				name := label
+				if name == "" {
+					name = "Email"
 				}
 				a.item.Fields = append(a.item.Fields, BwField{Type: 0, Name: name, Value: pt})
 			}
@@ -246,6 +323,18 @@ func BuildBitwardenJSON(vaultPath, masterPW, outPath string) (int, error) {
 		case "url":
 			a.urls = append(a.urls, pt)
 			a.hasCreds = true
+		case ".Android#":
+			if strings.HasPrefix(pt, "androidapp://") {
+				a.urls = append(a.urls, pt)
+			} else if !strings.ContainsAny(pt, " \t") && strings.Contains(pt, ".") {
+				a.urls = append(a.urls, "androidapp://"+pt)
+			} else {
+				name := label
+				if name == "" {
+					name = "Android App"
+				}
+				a.item.Fields = append(a.item.Fields, BwField{Type: 0, Name: name, Value: pt})
+			}
 		case "totp":
 			if a.totp == "" {
 				a.totp = pt
@@ -276,7 +365,25 @@ func BuildBitwardenJSON(vaultPath, masterPW, outPath string) (int, error) {
 	}
 
 	for _, a := range items {
-		if a.hasCreds {
+		// Promote first email to login.username if no explicit username was present.
+		if a.firstEmail != "" {
+			if a.hasCreds && a.user == "" {
+				a.user = a.firstEmail
+				a.emailIsUsed = true
+			} else if !a.emailIsUsed {
+				name := a.emailLabel
+				if name == "" {
+					name = "Email"
+				}
+				a.item.Fields = append(a.item.Fields, BwField{Type: 0, Name: name, Value: a.firstEmail})
+			}
+		}
+
+		if a.hasCard && a.category == "creditcard" {
+			a.item.Type = 3
+			c := a.card
+			a.item.Card = &c
+		} else if a.hasCreds {
 			a.item.Type = 1
 			var uris []BitwardenURI
 			for _, u := range dedupe(a.urls) {
@@ -311,10 +418,36 @@ func BuildBitwardenJSON(vaultPath, masterPW, outPath string) (int, error) {
 	return len(exp.Items), nil
 }
 
-// decodeFieldValue decrypts AES-256-GCM hex blobs for sensitive fields.
-// For TOTP, some Enpass versions store base32 or otpauth:// plaintext even when
-// marked sensitive, so we try GCM decryption first and fall back only if the
-// value is clearly not valid hex ciphertext.
+// parseCardExpiry normalizes Enpass expiry strings (e.g. "04/28", "04/2028", "2028-04").
+func parseCardExpiry(s string) (month, year string) {
+	s = strings.TrimSpace(s)
+	if parts := strings.Split(s, "/"); len(parts) == 2 {
+		m, y := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+		if len(y) == 2 {
+			y = "20" + y
+		}
+		return m, y
+	}
+	if parts := strings.Split(s, "-"); len(parts) == 2 {
+		a, b := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+		if len(a) == 4 {
+			return b, a
+		}
+		if len(b) == 2 {
+			b = "20" + b
+		}
+		return a, b
+	}
+	return "", ""
+}
+
+// decodeFieldValue handles Enpass v6's actual storage format:
+//   - `password` fields are always AES-256-GCM encrypted hex blobs.
+//   - Other `sensitive=1` fields (PIN, CVC, recovery phrases, private keys, TOTP)
+//     are typically stored in plaintext inside the SQLCipher DB, though some
+//     versions may GCM-encrypt them. We try GCM first; if it decrypts cleanly,
+//     return the plaintext. Otherwise, for `password` fail hard (never emit
+//     ciphertext), and for non-password fields keep the plaintext value.
 func decodeFieldValue(typ string, val, itemKey []byte, uuid string, sensitive bool) (string, bool) {
 	if len(val) == 0 {
 		return "", true
@@ -323,37 +456,25 @@ func decodeFieldValue(typ string, val, itemKey []byte, uuid string, sensitive bo
 	if !sensitive {
 		return s, true
 	}
-	if raw, derr := hex.DecodeString(strings.TrimSpace(s)); derr == nil && len(raw) >= 16 && len(itemKey) >= 44 {
+	trimmed := strings.TrimSpace(s)
+	if raw, derr := hex.DecodeString(trimmed); derr == nil && len(raw) >= 16 && len(itemKey) >= 44 {
 		if pt, ok := decryptGCM(raw, itemKey, uuid); ok {
 			return pt, true
 		}
-		// If TOTP happens to be valid hex-like length but fails GCM, don't leak ciphertext.
-		if typ != "totp" {
+		// Never leak undecryptable password or obvious hex ciphertext.
+		if typ == "password" || typ == "totp" {
 			return "", false
 		}
 	}
-	if typ == "totp" {
-		trimmed := strings.TrimSpace(s)
-		// Reject obvious raw hex ciphertext so we never import garbage as a TOTP secret.
-		if len(trimmed) >= 32 && isHex(trimmed) {
-			return "", false
-		}
-		return trimmed, true
+	if typ == "password" {
+		return "", false
 	}
-	return "", false
-}
-
-func isHex(s string) bool {
-	if len(s)%2 != 0 {
-		return false
-	}
-	_, err := hex.DecodeString(s)
-	return err == nil
+	return s, true
 }
 
 func isSensitiveFieldType(t string) bool {
 	switch t {
-	case "password", "totp":
+	case "password", "totp", "pin", "ccCvc", "ccPin":
 		return true
 	}
 	return false

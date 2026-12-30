@@ -43,7 +43,7 @@ func makeTestVault(t *testing.T) (path, masterPW string) {
 	for _, ddl := range []string{
 		`CREATE TABLE item (uuid TEXT PRIMARY KEY, title TEXT, key BLOB, deleted INTEGER DEFAULT 0, trashed INTEGER DEFAULT 0, category TEXT, note TEXT DEFAULT '', favorite INTEGER DEFAULT 0)`,
 		`CREATE TABLE folder (uuid TEXT PRIMARY KEY, title TEXT, deleted INTEGER DEFAULT 0)`,
-		`CREATE TABLE itemfolder (item_uuid TEXT, folder_uuid TEXT)`,
+		`CREATE TABLE folder_items (item_uuid TEXT, folder_uuid TEXT)`,
 		`CREATE TABLE itemfield (item_uuid TEXT, label TEXT, value TEXT, type TEXT, sensitive INTEGER DEFAULT 0, deleted INTEGER DEFAULT 0, orde INTEGER DEFAULT 0)`,
 		`CREATE TABLE passkeys (uuid TEXT PRIMARY KEY, item_uuid TEXT, label TEXT DEFAULT '', credential_id TEXT NOT NULL, relying_party_id TEXT NOT NULL, user_handle TEXT NOT NULL, user_display_name TEXT, private_key BLOB NOT NULL, created_at INTEGER DEFAULT 0, trashed INTEGER DEFAULT 0, deleted INTEGER DEFAULT 0)`,
 		`CREATE TABLE attachment (uuid TEXT PRIMARY KEY, item_uuid TEXT, name TEXT, size INTEGER DEFAULT 0, password TEXT DEFAULT '', data BLOB, deleted INTEGER DEFAULT 0)`,
@@ -103,7 +103,11 @@ func makeTestVault(t *testing.T) (path, masterPW string) {
 
 	mkItem("11111111-1111-4111-8111-111111111111", "Example", "user@example.com", "hunter2", "JBSWY3DPEHPK3PXP", "my important note", "sk-secret-999", 1, "backup-pw-456")
 	mkItem("22222222-2222-4222-8222-222222222222", "Acme Corp", "bob@acme.test", "s3cret!", "", "", "", 0, "")
-	db.Exec(`INSERT INTO itemfolder (item_uuid,folder_uuid) VALUES ('11111111-1111-4111-8111-111111111111','fld-1')`)
+	db.Exec(`INSERT INTO folder_items (item_uuid,folder_uuid) VALUES ('11111111-1111-4111-8111-111111111111','fld-1')`)
+
+	// Plaintext sensitive=1 fields (real Enpass v6 behavior for non-password fields).
+	db.Exec(`INSERT INTO itemfield (item_uuid,label,value,type,sensitive,deleted,orde) VALUES ('22222222-2222-4222-8222-222222222222','PIN','1234','pin',1,0,10)`)
+	db.Exec(`INSERT INTO itemfield (item_uuid,label,value,type,sensitive,deleted,orde) VALUES ('22222222-2222-4222-8222-222222222222','Recovery','word1 word2','text',1,0,11)`)
 
 	// Note-only item (no itemfield rows) must NOT be dropped.
 	noteKey := make([]byte, 44)
@@ -295,6 +299,13 @@ func TestBitwardenJSON(t *testing.T) {
 	acme, ok := byName["Acme Corp"]
 	if !ok || acme.Login == nil || acme.Login.TOTP != "" {
 		t.Errorf("Acme Corp unexpected: %+v", acme)
+	}
+	acmeFields := map[string]string{}
+	for _, f := range acme.Fields {
+		acmeFields[f.Name] = f.Value
+	}
+	if acmeFields["PIN"] != "1234" || acmeFields["Recovery"] != "word1 word2" {
+		t.Errorf("plaintext sensitive=1 fields dropped: %+v", acmeFields)
 	}
 
 	note, ok := byName["Recovery Note"]
