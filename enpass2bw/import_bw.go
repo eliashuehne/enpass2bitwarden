@@ -218,7 +218,7 @@ func BuildBitwardenJSON(vaultPath, masterPW, outPath string) (int, error) {
 				item: BitwardenItem{
 					Type:     itemType,
 					FolderID: itemFolder[iu],
-					Name:     m.title,
+					Name:     strings.TrimSpace(m.title),
 					Notes:    m.note,
 					Favorite: m.favorite,
 				},
@@ -358,12 +358,15 @@ func BuildBitwardenJSON(vaultPath, masterPW, outPath string) (int, error) {
 			a.urls = append(a.urls, pt)
 			a.hasCreds = true
 		case ".Android#":
-			if strings.HasPrefix(pt, "androidapp://") {
-				a.urls = append(a.urls, pt)
-			} else if !strings.ContainsAny(pt, " \t") && strings.Contains(pt, ".") {
-				a.urls = append(a.urls, "androidapp://"+pt)
+			pkg := strings.TrimSpace(pt)
+			if i := strings.LastIndex(pkg, "@"); i >= 0 && (strings.HasPrefix(pkg, "android://") || strings.HasPrefix(pkg, "androidapp://")) {
+				pkg = pkg[i+1:]
+			}
+			pkg = strings.TrimPrefix(strings.TrimPrefix(pkg, "androidapp://"), "android://")
+			if pkg != "" && !strings.ContainsAny(pkg, " \t") && strings.Contains(pkg, ".") {
+				a.urls = append(a.urls, "androidapp://"+pkg)
 			} else {
-				name := label
+				name := strings.TrimSpace(label)
 				if name == "" {
 					name = "Android App"
 				}
@@ -433,7 +436,7 @@ func BuildBitwardenJSON(vaultPath, masterPW, outPath string) (int, error) {
 			}
 			a.item.Login = &BitwardenLogin{
 				URIs:     uris,
-				Username: a.user,
+				Username: strings.TrimSpace(a.user),
 				Password: a.pass,
 				TOTP:     normalizeTOTP(a.totp),
 			}
